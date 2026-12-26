@@ -1,0 +1,121 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>My Journey</title>
+
+<!-- The map library: ready-made code that draws the map -->
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/maplibre-gl@5.24.2/dist/maplibre-gl.css">
+<script src="https://cdn.jsdelivr.net/npm/maplibre-gl@5.24.2/dist/maplibre-gl.js"></script>
+
+<!-- LOOK: colours, sizes and layout -->
+<style>
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; height: 100vh; height: 100dvh;
+    display: flex; flex-direction: column;
+    font: 16px/1.45 system-ui, sans-serif; color: #17301f; background: #fff;
+  }
+  #map { flex: 1; min-height: 0; background: #e8eee9; }
+  #panel { padding: 16px; border-top: 1px solid #d3ddd5; }
+  h1 { margin: 0 0 4px; font-size: 20px; }
+  #status { margin: 0 0 12px; min-height: 46px; }
+  #status.error { color: #a3241b; }
+  button {
+    width: 100%; min-height: 50px; border: 0; border-radius: 10px;
+    font: 600 17px system-ui, sans-serif; color: #fff; background: #1b6b3a; cursor: pointer;
+  }
+  button.stop { background: #45524a; }
+  button:focus-visible { outline: 3px solid #e0a100; outline-offset: 2px; }
+</style>
+</head>
+
+<!-- CONTENT: what is on the page -->
+<body>
+  <div id="map"></div>
+  <div id="panel">
+    <h1>My Journey</h1>
+    <p id="status" role="status">Press the button to see where you are.</p>
+    <button id="button">Show my location</button>
+  </div>
+
+<!-- BEHAVIOUR: what happens when you use it -->
+<script>
+  const statusText = document.getElementById("status");
+  const button = document.getElementById("button");
+  let map = null, dot = null, watchId = null;
+
+  function say(message, isError = false) {
+    statusText.textContent = message;
+    statusText.className = isError ? "error" : "";
+  }
+
+  // Draw the starting map (zoomed out, no location used yet)
+  try {
+    map = new maplibregl.Map({
+      container: "map",
+      style: "https://tiles.openfreemap.org/styles/liberty",
+      center: [15, 48], zoom: 3
+    });
+  } catch (error) {
+    say("The map could not load. Check your internet connection and refresh.", true);
+  }
+
+  // Runs every time the browser reports a position
+  function showPosition(position) {
+    const place = [position.coords.longitude, position.coords.latitude];
+    if (map) {
+      if (!dot) {
+        dot = new maplibregl.Marker({ color: "#1b6b3a" }).setLngLat(place).addTo(map);
+        map.jumpTo({ center: place, zoom: 15 });
+      } else {
+        dot.setLngLat(place);
+        map.easeTo({ center: place });
+      }
+    }
+    const metres = Math.round(position.coords.accuracy);
+    const time = new Date(position.timestamp).toLocaleTimeString();
+    const distance = metres < 1000 ? `${metres} m` : `${(metres / 1000).toFixed(1)} km`;
+    const hint = metres < 1000 ? "" : " This is a rough estimate. A phone with GPS will be closer.";
+    say(`Accurate to about ${distance}. Last updated at ${time}.${hint}`);
+  }
+
+  // Runs when the browser cannot give a position
+  function showProblem(error) {
+    if (error.code === error.PERMISSION_DENIED && !window.isSecureContext) {
+      stop();
+      say("Chrome doesn't allow location here. Open this page from its https:// web address instead of a downloaded file.", true);
+    } else if (error.code === error.PERMISSION_DENIED) {
+      stop();
+      say("Location is blocked. Allow it for this page in Chrome, and check that location is on in your device settings.", true);
+    } else {
+      say("Your device can't find its location yet. Still trying. Check that location is on in your device settings.", true);
+    }
+  }
+
+  function start() {
+    if (!navigator.geolocation) {
+      say("This browser can't share location.", true);
+      return;
+    }
+    say("Finding you. If Chrome asks for permission, choose Allow.");
+    button.textContent = "Stop";
+    button.className = "stop";
+    watchId = navigator.geolocation.watchPosition(showPosition, showProblem,
+      { enableHighAccuracy: true, timeout: 20000, maximumAge: 0 });
+  }
+
+  function stop() {
+    navigator.geolocation.clearWatch(watchId);
+    watchId = null;
+    if (dot) { dot.remove(); dot = null; }
+    button.textContent = "Show my location";
+    button.className = "";
+    say("Stopped. Your location is no longer being read.");
+  }
+
+  button.addEventListener("click", () => watchId === null ? start() : stop());
+</script>
+</body>
+</html>
