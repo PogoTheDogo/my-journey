@@ -30,6 +30,11 @@
     width: 100%; min-height: 50px; border: 0; border-radius: 10px;
     font: 600 17px system-ui, sans-serif; color: #fff; background: #1b6b3a; cursor: pointer;
   }
+  label { display: block; margin-bottom: 4px; font-weight: 600; }
+  input {
+    width: 100%; min-height: 48px; margin-bottom: 12px; padding: 0 12px;
+    border: 1px solid #7d8c82; border-radius: 10px; font: 17px ui-monospace, monospace;
+  }
   #share { margin-bottom: 10px; background: #fff; color: #1b6b3a; border: 2px solid #1b6b3a; }
   [hidden] { display: none !important; }
   button:disabled { opacity: .6; }
@@ -44,6 +49,10 @@
   <div id="panel">
     <h1 id="title">My Journey</h1>
     <p id="status" role="status">Press Start to share your live location through a private link.</p>
+    <div id="codeBox" hidden>
+      <label for="code">Start code</label>
+      <input id="code" type="text" autocomplete="off" autocapitalize="none" spellcheck="false" placeholder="xxxx-xxxx-xxxx-xxxx">
+    </div>
     <button id="share" hidden>Share viewing link</button>
     <button id="button">Start journey</button>
   </div>
@@ -109,8 +118,10 @@
   // ---------- Screen 1: the traveller ----------
   let watchId = null, journey = null, latest = null, sending = false, lastSent = 0, wakeLock = null;
 
-  const remember = key => { try { key ? localStorage.setItem("journey", key) : localStorage.removeItem("journey"); } catch {} };
-  const recall = () => { try { return localStorage.getItem("journey"); } catch { return null; } };
+  // Small notes kept in this browser only: the start code and the current journey
+  const remember = (name, value) => { try { value ? localStorage.setItem(name, value) : localStorage.removeItem(name); } catch {} };
+  const recall = name => { try { return localStorage.getItem(name); } catch { return null; } };
+  let startCode = recall("startCode");
 
   async function keepScreenOn() {
     try {
@@ -122,6 +133,12 @@
   function start() {
     if (!isSetUp) { say("Setup needed: add your Supabase details to config.js.", true); return; }
     if (!navigator.geolocation) { say("This browser can't share location.", true); return; }
+    if (!startCode) {
+      const typed = $("code").value.toLowerCase().replace(/[^0-9a-f]/g, "");
+      if (typed.length !== 16) { say("Enter your 16-character start code first.", true); $("code").focus(); return; }
+      startCode = typed;
+    }
+    $("codeBox").hidden = true;
     say("Finding you. If Chrome asks for permission, choose Allow.");
     button.textContent = "Stop and delete my location";
     button.className = "stop";
@@ -144,10 +161,19 @@
     const thisWatch = watchId;
     try {
       if (!journey) {
-        const created = await ask("start_journey");
+        const created = await ask("start_journey", { p_code: startCode });
+        if (!created) {
+          if (watchId === thisWatch) await stop();
+          startCode = null;
+          remember("startCode", null);
+          $("codeBox").hidden = false;
+          say("That start code isn't right. Check it and try again.", true);
+          return;
+        }
+        remember("startCode", startCode);
         if (watchId !== thisWatch) { await ask("end_journey", { p_write_key: created.write_key }); return; }
         journey = created;
-        remember(journey.write_key);
+        remember("journey", journey.write_key);
         shareButton.hidden = false;
       }
       const active = await ask("update_position", {
@@ -191,6 +217,8 @@
     if (wakeLock) { wakeLock.release().catch(() => {}); wakeLock = null; }
     removePin();
     shareButton.hidden = true;
+    $("codeBox").hidden = Boolean(recall("startCode"));
+    if (!recall("startCode")) startCode = null;
     button.textContent = "Start journey";
     button.className = "";
     say("Stopped.");
@@ -198,7 +226,7 @@
     button.disabled = true;
     try {
       await ask("end_journey", { p_write_key: key });
-      remember(null);
+      remember("journey", null);
       say("Stopped. Your location was deleted and the link no longer works.");
     } catch {
       say("Stopped sending, but your last position could not be deleted. Reconnect and refresh this page to delete it. The link expires within 3 hours.", true);
@@ -248,15 +276,16 @@
   if (viewId) {
     watchJourney(viewId);
   } else {
+    $("codeBox").hidden = Boolean(startCode);
     button.addEventListener("click", () => watchId === null ? start() : stop());
     shareButton.addEventListener("click", shareLink);
     document.addEventListener("visibilitychange", () => {
       if (document.visibilityState === "visible" && watchId !== null) keepScreenOn();
     });
     // If a journey was left open earlier, delete it
-    const old = recall();
+    const old = recall("journey");
     if (old && isSetUp) ask("end_journey", { p_write_key: old })
-      .then(() => { if (recall() === old) remember(null); }).catch(() => {});
+      .then(() => { if (recall("journey") === old) remember("journey", null); }).catch(() => {});
   }
 </script>
 </body>
