@@ -35,7 +35,8 @@
     width: 100%; min-height: 48px; margin-bottom: 12px; padding: 0 12px;
     border: 1px solid #7d8c82; border-radius: 10px; font: 17px ui-monospace, monospace;
   }
-  #share { margin-bottom: 10px; background: #fff; color: #1b6b3a; border: 2px solid #1b6b3a; }
+  #mail { margin: 0 0 12px; }
+  #retry, #share { margin-bottom: 10px; background: #fff; color: #1b6b3a; border: 2px solid #1b6b3a; }
   [hidden] { display: none !important; }
   button:disabled { opacity: .6; }
   button.stop { background: #45524a; }
@@ -53,6 +54,8 @@
       <label for="code">Start code</label>
       <input id="code" type="text" autocomplete="off" autocapitalize="none" spellcheck="false" placeholder="xxxx-xxxx-xxxx-xxxx">
     </div>
+    <p id="mail" role="status" hidden></p>
+    <button id="retry" hidden>Try the email again</button>
     <button id="share" hidden>Share viewing link</button>
     <button id="button">Start journey</button>
   </div>
@@ -182,6 +185,7 @@
       });
       if (watchId !== thisWatch) return;
       if (active) {
+        if (!journey.emailAsked) { journey.emailAsked = true; sendEmail(); }
         say(`Sharing live. Accurate to about ${inWords(latest.accuracy)}. Last sent at ${new Date().toLocaleTimeString()}.`);
       } else {
         await stop();
@@ -216,7 +220,7 @@
     watchId = null; journey = null; latest = null; lastSent = 0;
     if (wakeLock) { wakeLock.release().catch(() => {}); wakeLock = null; }
     removePin();
-    shareButton.hidden = true;
+    shareButton.hidden = $("mail").hidden = $("retry").hidden = true;
     $("codeBox").hidden = Boolean(recall("startCode"));
     if (!recall("startCode")) startCode = null;
     button.textContent = "Start journey";
@@ -233,6 +237,32 @@
     } finally {
       button.disabled = false;
     }
+  }
+
+  // Asks our email function to send the link. The email address is stored there, not here.
+  async function sendEmail() {
+    const current = journey;
+    if (!current) return;
+    $("retry").hidden = true;
+    $("mail").hidden = false;
+    $("mail").textContent = "Sending the email.";
+    let message, failed = true;
+    try {
+      const reply = await fetch(`${new URL(SUPABASE_URL).origin}/functions/v1/send-link`, {
+        method: "POST",
+        headers: { apikey: SUPABASE_KEY, "Content-Type": "application/json" },
+        body: JSON.stringify({ write_key: current.write_key }),
+        signal: AbortSignal.timeout(25000)
+      });
+      const details = await reply.json().catch(() => ({}));
+      failed = !reply.ok && reply.status !== 409;
+      message = failed ? `Email not sent. ${details.message || `Error ${reply.status}.`}` : "Viewing link emailed.";
+    } catch {
+      message = "Email not confirmed. The email service couldn't be reached.";
+    }
+    if (journey !== current) return;   // stopped in the meantime
+    $("mail").textContent = message;
+    $("retry").hidden = !failed;
   }
 
   async function shareLink() {
@@ -279,6 +309,7 @@
     $("codeBox").hidden = Boolean(startCode);
     button.addEventListener("click", () => watchId === null ? start() : stop());
     shareButton.addEventListener("click", shareLink);
+    $("retry").addEventListener("click", sendEmail);
     document.addEventListener("visibilitychange", () => {
       if (document.visibilityState === "visible" && watchId !== null) keepScreenOn();
     });
