@@ -3,11 +3,15 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="strict-origin-when-cross-origin">
 <title>My Journey</title>
 
 <!-- The map library: ready-made code that draws the map -->
 <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/maplibre-gl@5.24.2/dist/maplibre-gl.css">
 <script src="https://cdn.jsdelivr.net/npm/maplibre-gl@5.24.2/dist/maplibre-gl.js"></script>
+
+<!-- Your database connection details -->
+<script src="config.js"></script>
 
 <!-- LOOK: colours, sizes and layout -->
 <style>
@@ -26,6 +30,9 @@
     width: 100%; min-height: 50px; border: 0; border-radius: 10px;
     font: 600 17px system-ui, sans-serif; color: #fff; background: #1b6b3a; cursor: pointer;
   }
+  #share { margin-bottom: 10px; background: #fff; color: #1b6b3a; border: 2px solid #1b6b3a; }
+  [hidden] { display: none !important; }
+  button:disabled { opacity: .6; }
   button.stop { background: #45524a; }
   button:focus-visible { outline: 3px solid #e0a100; outline-offset: 2px; }
 </style>
@@ -35,23 +42,25 @@
 <body>
   <div id="map"></div>
   <div id="panel">
-    <h1>My Journey</h1>
-    <p id="status" role="status">Press the button to see where you are.</p>
-    <button id="button">Show my location</button>
+    <h1 id="title">My Journey</h1>
+    <p id="status" role="status">Press Start to share your live location through a private link.</p>
+    <button id="share" hidden>Share viewing link</button>
+    <button id="button">Start journey</button>
   </div>
 
 <!-- BEHAVIOUR: what happens when you use it -->
 <script>
-  const statusText = document.getElementById("status");
-  const button = document.getElementById("button");
-  let map = null, dot = null, watchId = null;
+  const $ = id => document.getElementById(id);
+  const statusText = $("status"), button = $("button"), shareButton = $("share");
+  const SEND_EVERY = 3000, CHECK_EVERY = 3000;   // milliseconds
+  let map = null, dot = null;
 
   function say(message, isError = false) {
     statusText.textContent = message;
     statusText.className = isError ? "error" : "";
   }
 
-  // Draw the starting map (zoomed out, no location used yet)
+  // ---------- Map (used by both screens) ----------
   try {
     map = new maplibregl.Map({
       container: "map",
@@ -62,60 +71,193 @@
     say("The map could not load. Check your internet connection and refresh.", true);
   }
 
-  // Runs every time the browser reports a position
-  function showPosition(position) {
-    const place = [position.coords.longitude, position.coords.latitude];
-    if (map) {
-      if (!dot) {
-        dot = new maplibregl.Marker({ color: "#1b6b3a" }).setLngLat(place).addTo(map);
-        map.jumpTo({ center: place, zoom: 15 });
-      } else {
-        dot.setLngLat(place);
-        map.easeTo({ center: place });
-      }
+  function movePin(lng, lat) {
+    if (!map) return;
+    if (!dot) {
+      dot = new maplibregl.Marker({ color: "#1b6b3a" }).setLngLat([lng, lat]).addTo(map);
+      map.jumpTo({ center: [lng, lat], zoom: 15 });
+    } else {
+      dot.setLngLat([lng, lat]);
+      map.easeTo({ center: [lng, lat] });
     }
-    const metres = Math.round(position.coords.accuracy);
-    const time = new Date(position.timestamp).toLocaleTimeString();
-    const distance = metres < 1000 ? `${metres} m` : `${(metres / 1000).toFixed(1)} km`;
-    const hint = metres < 1000 ? "" : " This is a rough estimate. A phone with GPS will be closer.";
-    say(`Accurate to about ${distance}. Last updated at ${time}.${hint}`);
+  }
+  function removePin() { if (dot) { dot.remove(); dot = null; } }
+  function inWords(metres) {
+    return metres < 1000 ? `${Math.round(metres)} m` : `${(metres / 1000).toFixed(1)} km`;
   }
 
-  // Runs when the browser cannot give a position
-  function showProblem(error) {
-    if (error.code === error.PERMISSION_DENIED && !window.isSecureContext) {
-      stop();
-      say("Chrome doesn't allow location here. Open this page from its https:// web address instead of a downloaded file.", true);
-    } else if (error.code === error.PERMISSION_DENIED) {
-      stop();
-      say("Location is blocked. Allow it for this page in Chrome, and check that location is on in your device settings.", true);
-    } else {
-      say("Your device can't find its location yet. Still trying. Check that location is on in your device settings.", true);
+  // ---------- Talking to the database ----------
+  const isSetUp = typeof SUPABASE_URL === "string" && SUPABASE_URL.startsWith("https://")
+               && SUPABASE_KEY.startsWith("sb_publishable_");
+
+  async function ask(action, details = {}) {
+    const address = `${new URL(SUPABASE_URL).origin}/rest/v1/rpc/${action}`;
+    const reply = await fetch(address, {
+      method: "POST",
+      headers: { apikey: SUPABASE_KEY, "Content-Type": "application/json" },
+      body: JSON.stringify(details),
+      signal: AbortSignal.timeout(15000)
+    });
+    if (!reply.ok) {
+      const error = new Error(`Database replied with error ${reply.status}`);
+      error.status = reply.status;
+      throw error;
     }
+    return reply.json();
+  }
+
+  // ---------- Screen 1: the traveller ----------
+  let watchId = null, journey = null, latest = null, sending = false, lastSent = 0, wakeLock = null;
+
+  const remember = key => { try { key ? localStorage.setItem("journey", key) : localStorage.removeItem("journey"); } catch {} };
+  const recall = () => { try { return localStorage.getItem("journey"); } catch { return null; } };
+
+  async function keepScreenOn() {
+    try {
+      const lock = await navigator.wakeLock.request("screen");
+      if (watchId === null) lock.release(); else wakeLock = lock;
+    } catch {}   // not supported or refused: the journey still works
   }
 
   function start() {
-    if (!navigator.geolocation) {
-      say("This browser can't share location.", true);
-      return;
-    }
+    if (!isSetUp) { say("Setup needed: add your Supabase details to config.js.", true); return; }
+    if (!navigator.geolocation) { say("This browser can't share location.", true); return; }
     say("Finding you. If Chrome asks for permission, choose Allow.");
-    button.textContent = "Stop";
+    button.textContent = "Stop and delete my location";
     button.className = "stop";
     watchId = navigator.geolocation.watchPosition(showPosition, showProblem,
       { enableHighAccuracy: true, timeout: 20000, maximumAge: 0 });
+    keepScreenOn();
   }
 
-  function stop() {
+  function showPosition(position) {
+    latest = position.coords;
+    movePin(latest.longitude, latest.latitude);
+    send();
+  }
+
+  // Sends the latest position, at most once every few seconds
+  async function send() {
+    if (sending || watchId === null || Date.now() - lastSent < SEND_EVERY) return;
+    sending = true;
+    lastSent = Date.now();
+    const thisWatch = watchId;
+    try {
+      if (!journey) {
+        const created = await ask("start_journey");
+        if (watchId !== thisWatch) { await ask("end_journey", { p_write_key: created.write_key }); return; }
+        journey = created;
+        remember(journey.write_key);
+        shareButton.hidden = false;
+      }
+      const active = await ask("update_position", {
+        p_write_key: journey.write_key, p_lat: latest.latitude,
+        p_lng: latest.longitude, p_accuracy: latest.accuracy
+      });
+      if (watchId !== thisWatch) return;
+      if (active) {
+        say(`Sharing live. Accurate to about ${inWords(latest.accuracy)}. Last sent at ${new Date().toLocaleTimeString()}.`);
+      } else {
+        await stop();
+        say("This journey reached its 3-hour limit and has ended. Press Start for a new link.");
+      }
+    } catch (error) {
+      if (watchId === thisWatch) say(error.status
+        ? `${error.message}. Check config.js and that setup.sql was run.`
+        : "Can't reach the database. Still trying. Check your internet connection.", true);
+    } finally {
+      sending = false;
+    }
+  }
+  // Keeps sending while you stand still, so your viewer knows you're connected
+  setInterval(() => { if (latest) send(); }, 5000);
+
+  function showProblem(error) {
+    if (error.code === error.PERMISSION_DENIED) {
+      const secure = window.isSecureContext;
+      stop();
+      say(secure
+        ? "Location is blocked. Allow it for this page in Chrome, and check that location is on in your device settings."
+        : "Chrome doesn't allow location here. Open this page from its https:// web address instead of a downloaded file.", true);
+    } else {
+      say("Your device can't find its location right now. Still trying.", true);
+    }
+  }
+
+  async function stop() {
     navigator.geolocation.clearWatch(watchId);
-    watchId = null;
-    if (dot) { dot.remove(); dot = null; }
-    button.textContent = "Show my location";
+    const key = journey && journey.write_key;
+    watchId = null; journey = null; latest = null; lastSent = 0;
+    if (wakeLock) { wakeLock.release().catch(() => {}); wakeLock = null; }
+    removePin();
+    shareButton.hidden = true;
+    button.textContent = "Start journey";
     button.className = "";
-    say("Stopped. Your location is no longer being read.");
+    say("Stopped.");
+    if (!key) return;
+    button.disabled = true;
+    try {
+      await ask("end_journey", { p_write_key: key });
+      remember(null);
+      say("Stopped. Your location was deleted and the link no longer works.");
+    } catch {
+      say("Stopped sending, but your last position could not be deleted. Reconnect and refresh this page to delete it. The link expires within 3 hours.", true);
+    } finally {
+      button.disabled = false;
+    }
   }
 
-  button.addEventListener("click", () => watchId === null ? start() : stop());
+  async function shareLink() {
+    const link = `${location.href.split("#")[0]}#view=${journey.view_id}`;
+    try {
+      if (navigator.share) await navigator.share({ title: "My live journey", url: link });
+      else { await navigator.clipboard.writeText(link); shareButton.textContent = "Link copied"; setTimeout(() => shareButton.textContent = "Share viewing link", 2000); }
+    } catch (error) {
+      if (error.name !== "AbortError") prompt("Copy this link:", link);
+    }
+  }
+
+  // ---------- Screen 2: the viewer ----------
+  async function watchJourney(viewId) {
+    $("title").textContent = "Live journey";
+    button.hidden = true;
+    say("Loading the journey.");
+    if (!isSetUp) { say("Setup needed: add your Supabase details to config.js.", true); return; }
+    while (true) {
+      try {
+        const place = await ask("get_position", { p_view_id: viewId });
+        if (!place) { removePin(); say("This journey has ended, or the link has expired."); return; }
+        if (place.lat === null) say("Waiting for the first position.");
+        else {
+          movePin(place.lng, place.lat);
+          if (place.age_seconds > 30) say(`No update for ${place.age_seconds < 120 ? place.age_seconds + " seconds" : Math.round(place.age_seconds / 60) + " minutes"}. This is the last known position.`, true);
+          else say(`Live. Accurate to about ${inWords(place.accuracy)}.`);
+        }
+      } catch (error) {
+        if (error.status === 400) { say("This link isn't valid. Ask for a new one.", true); return; }
+        say("Can't reach the database. Still trying.", true);
+      }
+      await new Promise(done => setTimeout(done, CHECK_EVERY));
+    }
+  }
+
+  // ---------- Which screen to show ----------
+  const viewId = new URLSearchParams(location.hash.slice(1)).get("view");
+  window.addEventListener("hashchange", () => location.reload());
+
+  if (viewId) {
+    watchJourney(viewId);
+  } else {
+    button.addEventListener("click", () => watchId === null ? start() : stop());
+    shareButton.addEventListener("click", shareLink);
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "visible" && watchId !== null) keepScreenOn();
+    });
+    // If a journey was left open earlier, delete it
+    const old = recall();
+    if (old && isSetUp) ask("end_journey", { p_write_key: old })
+      .then(() => { if (recall() === old) remember(null); }).catch(() => {});
+  }
 </script>
 </body>
 </html>
